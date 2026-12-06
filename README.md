@@ -58,7 +58,8 @@ same sample weights for FMLE, both fitters, and likelihood evaluation.
 ## Sample weights
 
 Pass `sample_weight=w` to `get_FMLE`, `FMLE`, `estimate_optimal_B`,
-`estimate_primal_B`, or `evaluate_true_log_likelihood`. The alternate
+`estimate_primal_B`, `estimate_adaptive_primal_B`, `estimate_iterative_sos_B`,
+`estimate_cross_block_B`, or `evaluate_true_log_likelihood`. The alternate
 `estimate_optimal_B_with_grad` and `CachedObjective` also accept it.
 
 ```python
@@ -262,6 +263,87 @@ feature/moment blocks, but not those caches. The existing full-model and
 fixed-basis primal APIs are unchanged. This adaptive fit remains a restricted
 family and uses the same bounded-fitting/unbounded-general-sampler distinction
 described below.
+
+## SOS blocks with repeated basis additions
+
+`estimate_iterative_sos_B` adds full-matrix gradient directions after short
+coefficient blocks, rather than waiting for each coefficient problem to converge:
+
+```python
+from sliced_normals import estimate_iterative_sos_B
+
+B, info = estimate_iterative_sos_B(
+    data, degree=2, sample_weight=None,  # Or row-aligned observation weights
+    sos_steps=10, add_per_round=3, max_added=60, max_rounds=60,
+    random_state=42, return_info=True,
+)
+print(info.added_terms, info.active_added_terms)
+print(info.projected_gradient_norm, info.matrix_projected_gradient_norm)
+print(info.success, info.search_stopping_reason)
+```
+
+The initial dictionary contains the constant plus the FMLE-whitened monomials:
+45 atoms for eight variables at degree 2. After at most `sos_steps` L-BFGS-B
+iterations, the fitter forms the full data-minus-model moment gradient in these
+fixed whitened coordinates. It scans its negative eigenvectors, skips collinear
+duplicates, and appends up to `add_per_round` new squared polynomials at zero
+coefficient. All old coefficients are retained and jointly updated in the next
+block. Linear dependence of polynomial vectors is allowed because their rank-one
+matrices may add useful matrix directions. Polynomial degree does not increase.
+
+The dictionary has at most `initial_term_count + max_added` terms. Reaching its
+cap stops additions but allows coefficient blocks to continue. Neither an
+unconverged short coefficient block nor a duplicate leading eigenvector stops
+the search. No batch is appended after the final scheduled coefficient block.
+`info.history` records block iterations, objectives, added/retained counts and
+both stationarity measures. `max_time` optionally limits fitting time between
+blocks. Setting `max_rounds=0` returns the initialization.
+
+Integration uses one fixed training grid throughout. The importance-point and
+sampler arguments follow the adaptive fitter's convention: all proposal draws,
+including outside-box draws, remain in the denominator. Observation weights
+enter the likelihood and feature moments, not the integration measure. Final
+independent audits compare the initialization and returned model on common
+fresh draws; `audit_batches=0` disables them. Unlike the older adaptive routine,
+this fitter has no fresh-batch acceptance or marginal-deterioration gates.
+
+`info.gradient_tolerance_met` concerns the coefficient projected gradient.
+`info.matrix_gradient_tolerance_met` concerns the full matrix projected gradient
+on `Theta >= min_coefficient*I` in the fixed whitened coordinates. `info.success`
+requires both. A coefficient optimum at the dictionary cap is reported separately
+and is not labeled full-matrix convergence. These tests concern the finite-grid
+objective, not continuous normalization or predictive performance.
+
+`info.polynomials` and `info.coefficients` reconstruct `B` in the usual monomial
+order. Alternatively, `B = info.feature_transform @ info.gram_matrix @
+info.feature_transform.T`. Evaluate centered polynomials using
+`info.feature_mean`, `info.baseline_basis[1:]` and `info.sos_directions` when
+raw monomial evaluation suffers cancellation. Existing full, primal and adaptive
+fitters are unchanged.
+
+## Cross-block fitting
+
+Supply a partition into two groups of zero-based column positions. The fitter
+estimates a primal SN for each group, then uses projected gradient to fit their
+cross block under the joint likelihood with the subgroup coefficients fixed.
+The fitted joint density can have different marginals from the subgroup fits.
+
+```python
+from sliced_normals import estimate_cross_block_B
+
+# Three-column data, with the first and third columns grouped together.
+B, info = estimate_cross_block_B(
+    data, groups=((0, 2), (1,)), degree=2, random_state=42, return_info=True,
+)
+print(-info.fun, info.projected_gradient_norm, info.success)
+```
+
+`B` uses the usual joint monomial order. `info.fun` gives the negative mean log
+likelihood on the joint integration design. `info.success` checks the requested
+tolerances for both subgroup fits and the cross block. Use `n_grid` and
+`n_subgroup_grid` to control integration counts. Powers of two preserve the
+balance of the scrambled Sobol designs. For a custom joint proposal, supply
+`integration_points` and `proposal_log_density` for all draws.
 
 ## Numerical notes
 
