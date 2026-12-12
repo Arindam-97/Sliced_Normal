@@ -103,6 +103,20 @@ class _SamePointSteepestDescent(SteepestDescent):
         )
 
 
+def _importance_grid(integration_points, proposal_log_density, low, high):
+    points = np.asarray(integration_points, dtype=np.float64)
+    log_q = np.asarray(proposal_log_density, dtype=np.float64)
+    if (points.ndim != 2 or not len(points) or points.shape[1] != len(low)
+            or not np.isfinite(points).all()):
+        raise ValueError("integration_points must be finite rows matching the data columns")
+    if log_q.shape != (len(points),) or not np.isfinite(log_q).all():
+        raise ValueError("proposal_log_density must be finite with one value per draw")
+    inside = np.all((points >= low) & (points <= high), axis=1)
+    if not inside.any():
+        raise ValueError("No integration_points lie inside the fitting box")
+    return points[inside], -log_q[inside] - np.log(len(points)), len(points)
+
+
 class CachedObjective:
     """Cost and Euclidean gradient on a fixed integration grid.
 
@@ -113,7 +127,7 @@ class CachedObjective:
     """
 
     def __init__(self, Z, Z_grid, volume, penalty_lambda=0.0,
-                 winsor_threshold=1e-10, *, sample_weight=None):
+                 winsor_threshold=1e-10, *, sample_weight=None, log_grid_weights=None):
         Z = np.asarray(Z, dtype=np.float64)
         grid = np.asarray(Z_grid, dtype=np.float64)
         if (Z.ndim != 2 or grid.ndim != 2 or not len(Z) or not len(grid)
@@ -139,6 +153,13 @@ class CachedObjective:
                           if winsor_threshold > 0 else -np.inf)
         self.log_volume = np.log(volume)
         self.log_grid_count = np.log(len(grid))
+        self.log_grid_weights = None
+        if log_grid_weights is not None:
+            log_weights = np.array(log_grid_weights, dtype=np.float64, copy=True)
+            if log_weights.shape != (len(grid),) or not np.isfinite(log_weights).all():
+                raise ValueError("log_grid_weights must be finite with one value per integration row")
+            log_weights.setflags(write=False)
+            self.log_grid_weights = log_weights
         self._B = None
         self._gradient = None
         self.energy_evaluations = 0
@@ -152,10 +173,15 @@ class CachedObjective:
         if self._B is not None and np.array_equal(B, self._B):
             return
 
-        # Retain the original contraction; feature/kernel changes are out of scope.
-        energy = np.einsum("ij,jk,ik->i", self.grid, B, self.grid)
-        log_sum = logsumexp(-energy)
-        raw_log_integral = log_sum - self.log_grid_count + self.log_volume
+        if self.log_grid_weights is None:
+            # Keep the legacy uniform evaluation order.
+            log_mass = -np.einsum("ij,jk,ik->i", self.grid, B, self.grid)
+            log_sum = logsumexp(log_mass)
+            raw_log_integral = log_sum - self.log_grid_count + self.log_volume
+        else:
+            energy = np.einsum("ij,ij->i", self.grid @ B, self.grid)
+            log_mass = self.log_grid_weights - energy
+            log_sum = raw_log_integral = logsumexp(log_mass)
         norm = np.sqrt(np.sum(B ** 2))
         self._cost = float(
             np.sum(B * self.second_moment)
@@ -165,7 +191,7 @@ class CachedObjective:
         # Python max(raw, floor) chooses its first argument at equality, as in
         # the original autograd objective. Below the floor its derivative is 0.
         self._partition_active = raw_log_integral >= self.log_floor
-        self._weights = (np.exp(-energy - log_sum)
+        self._weights = (np.exp(log_mass - log_sum)
                          if self._partition_active else None)
         self._norm = norm
         self._B = B.copy()
@@ -197,7 +223,8 @@ class CachedObjective:
 def estimate_optimal_B(data, degree=2, n_grid=10000, verbosity=2,
                        max_iterations=1000, min_gradient_norm=1e-4,
                        penalty_lambda=0.0, winsor_threshold=1e-10, *,
-                       sample_weight=None):
+                       sample_weight=None, integration_points=None, proposal_log_density=None,
+                       initial_B=None):
     """Drop-in replacement for the original default estimate_optimal_B.
 
     Seed NumPy identically before old/new calls for the same integration points.
@@ -210,14 +237,52 @@ def estimate_optimal_B(data, degree=2, n_grid=10000, verbosity=2,
     Explicit weights use feature-space ML covariance in FMLE (including uniform
     weights), rather than the legacy n-1 convention. The integration box still
     uses every input row, including zero-weight observations.
+
+    Supply integration_points and proposal_log_density together to use a
+    fixed importance design in place of the default uniform draws. Include
+    all draws and their log proposal densities. Outside-box draws contribute
+    zero to the integral and remain in the draw count.
+
+    initial_B optionally supplies a symmetric positive definite starting
+    matrix in the package's monomial order. The default starts from FMLE.
     """
     _normalize_sample_weight(sample_weight, len(data))
-    Z_df, Z_grid_df, volume = get_F_and_Random_Samples(data, degree, n_grid)
+    if (integration_points is None) != (proposal_log_density is None):
+        raise ValueError("Supply integration_points and proposal_log_density together")
+    log_grid_weights = None
+    if integration_points is None:
+        Z_df, Z_grid_df, volume = get_F_and_Random_Samples(data, degree, n_grid)
+    else:
+        values = np.asarray(data, dtype=np.float64)
+        if (values.ndim != 2 or len(values) < 2 or values.shape[1] == 0
+                or not np.isfinite(values).all()):
+            raise ValueError("data must be a finite 2D array with at least two rows")
+        low = values.min(axis=0) - 0.01 * np.abs(values.min(axis=0))
+        high = values.max(axis=0) + 0.01 * np.abs(values.max(axis=0))
+        volume = np.prod(high - low)
+        if not np.isfinite(volume) or volume <= 0:
+            raise ValueError("data must define a positive finite integration box")
+        points, log_grid_weights, _ = _importance_grid(
+            integration_points, proposal_log_density, low, high)
+        Z_df = Features(pd.DataFrame(values), degree)
+        Z_grid_df = Features(pd.DataFrame(points), degree)
     Z = np.asarray(Z_df.values, dtype=np.float64)
     Z_grid = np.asarray(Z_grid_df.values, dtype=np.float64)
-    B_fmle = FMLE(Z_df.iloc[:, 1:].to_numpy(dtype=float), sample_weight=sample_weight)
+    if initial_B is None:
+        initial_point = FMLE(Z_df.iloc[:, 1:].to_numpy(dtype=float), sample_weight=sample_weight)
+    else:
+        initial_point = np.asarray(initial_B, dtype=np.float64)
+        if (initial_point.shape != (Z.shape[1], Z.shape[1])
+                or not np.isfinite(initial_point).all()
+                or not np.allclose(initial_point, initial_point.T, rtol=1e-10, atol=1e-12)):
+            raise ValueError("initial_B must be finite and symmetric with one row per monomial")
+        initial_point = (initial_point + initial_point.T) / 2
+        try:
+            np.linalg.cholesky(initial_point)
+        except np.linalg.LinAlgError as error:
+            raise ValueError("initial_B must be positive definite") from error
     objective = CachedObjective(Z, Z_grid, volume, penalty_lambda, winsor_threshold,
-                                sample_weight=sample_weight)
+                                sample_weight=sample_weight, log_grid_weights=log_grid_weights)
     manifold = SymmetricPositiveDefinite(Z.shape[1])
 
     @pymanopt_numpy(manifold)
@@ -233,7 +298,7 @@ def estimate_optimal_B(data, degree=2, n_grid=10000, verbosity=2,
         verbosity=verbosity, max_iterations=max_iterations,
         min_gradient_norm=min_gradient_norm,
     )
-    return optimizer.run(problem, initial_point=B_fmle).point
+    return optimizer.run(problem, initial_point=initial_point).point
 
 
 def estimate_optimal_B_with_grad(data, degree=2, n_grid=10000, verbosity=2,
@@ -446,20 +511,10 @@ def estimate_primal_B(data, degree=2, n_grid=10000, *, sample_weight=None,
         Z, Z_grid, volume = get_F_and_Random_Samples(pd.DataFrame(values), degree, n_grid)
         integration_count = int(n_grid)
     else:
-        points = np.asarray(integration_points, dtype=np.float64)
-        log_q = np.asarray(proposal_log_density, dtype=np.float64)
-        if (points.ndim != 2 or not len(points) or points.shape[1] != values.shape[1]
-                or not np.isfinite(points).all()):
-            raise ValueError("integration_points must be finite rows matching the data columns")
-        if log_q.shape != (len(points),) or not np.isfinite(log_q).all():
-            raise ValueError("proposal_log_density must be finite with one value per draw")
-        inside = np.all((points >= low) & (points <= high), axis=1)
-        if not inside.any():
-            raise ValueError("No integration_points lie inside the fitting box")
-        integration_count = len(points)
-        log_grid_weights = -log_q[inside] - np.log(integration_count)
+        points, log_grid_weights, integration_count = _importance_grid(
+            integration_points, proposal_log_density, low, high)
         Z = Features(pd.DataFrame(values), degree)
-        Z_grid = Features(pd.DataFrame(points[inside]), degree)
+        Z_grid = Features(pd.DataFrame(points), degree)
     Z = Z.to_numpy(dtype=np.float64)
     Z_grid = Z_grid.to_numpy(dtype=np.float64)
     if not np.isfinite(Z).all() or not np.isfinite(Z_grid).all():
