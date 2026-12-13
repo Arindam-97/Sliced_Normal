@@ -1,0 +1,72 @@
+:root {
+  color-scheme: light;
+  --ink: #142638;
+  --muted: #46596b;
+  --accent: #146879;
+  --surface: #f0f4f7;
+  --line: #d4dfe6;
+  --white: #fff;
+  font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--surface);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: inherit; }
+a:hover { text-decoration-thickness: 2px; }
+a:focus-visible, video:focus-visible { outline: 3px solid #eb975e; outline-offset: 4px; }
+.wrap { width: min(100% - 3rem, 74rem); margin-inline: auto; }
+.masthead { background: #10273a; color: var(--white); }
+.masthead .wrap { padding-block: 2rem 3.25rem; }
+.brand { display: inline-block; color: #c8dfe6; font-size: .875rem; font-weight: 650; }
+h1 {
+  margin: 1.5rem 0 .8rem;
+  max-width: 20ch;
+  font-size: clamp(2.45rem, 6vw, 4.6rem);
+  font-weight: 650;
+  letter-spacing: -.045em;
+  line-height: 1.03;
+}
+.masthead p { max-width: 58ch; margin: 0; color: #d5e6ed; font-size: 1.05rem; line-height: 1.65; }
+main { padding-block: 2rem 4rem; }
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.15rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.clip {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  background: var(--white);
+}
+video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  background: var(--white);
+  border-bottom: 1px solid var(--line);
+}
+video:focus-visible { outline-offset: -4px; }
+.details {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: .9rem 1rem 1rem;
+}
+.details h2 { margin: 0; font-size: 1rem; font-weight: 650; }
+.details a { color: var(--accent); font-size: .875rem; font-weight: 650; text-underline-offset: .19em; }
+@media (max-width: 56rem) {
+  .gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 36rem) {
+  .wrap { width: calc(100% - 2rem); }
+  .gallery { grid-template-columns: minmax(0, 1fr); }
+  .masthead .wrap { padding-block: 1.4rem 2.15rem; }
+  main { padding-block: 1.25rem 2rem; }
+}
